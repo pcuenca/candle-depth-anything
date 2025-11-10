@@ -37,7 +37,9 @@ struct MainCommand: AsyncParsableCommand {
 
     func downloadCandleModel() async throws -> URL {
         // TODO: maybe push fp16 variants to the Hub
-        try await Hub.snapshot(from: "pcuenq/candle-depth-anything-v2-small", matching: ["*.safetensors"])
+        try await Hub.snapshot(from: "pcuenq/candle-depth-anything-v2-small", matching: ["*.fp16.safetensors"]) { progress in
+            print(progress.fractionCompleted)
+        }
     }
 
     func loadCandleModel() async throws {
@@ -154,7 +156,7 @@ struct MainCommand: AsyncParsableCommand {
         let status = candle_depth_infer(&candleRequest, &candleOutputImage)
         guard status == Ok else {
             let lastError = String(cString: candle_depth_last_error())
-            throw DepthError("Candle depth inference error: \(lastError)")
+            throw DepthError("Candle depth inference error: \(lastError)") 
         }
         var duration = clock.now - start
         print("Model inference took \(duration.formatted(.units(allowed: [.seconds, .milliseconds])))")
