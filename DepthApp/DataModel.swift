@@ -17,6 +17,8 @@ final class DataModel: ObservableObject {
     /// The last image captured from the camera.
     var lastImage = OSAllocatedUnfairLock<CIImage?>(uncheckedState: nil)
 
+    lazy var candleInputImage = makeDepthInput(from: inputPixelBuffer)
+
     var candleOutputImage = CandleDepthImage()
 
     /// The resulting depth image.
@@ -93,8 +95,7 @@ final class DataModel: ObservableObject {
 
         context.render(inputImage, to: inputPixelBuffer)
 
-        // TODO: can we create once?
-        guard let candleInputImage = makeDepthInput(from: inputPixelBuffer) else {
+        guard let candleInputImage = candleInputImage else {
             throw DepthError("Could not render image as CandleDepthImageView")
         }
 
