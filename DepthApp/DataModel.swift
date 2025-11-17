@@ -1,22 +1,23 @@
 import CoreImage
-import CoreML
 import SwiftUI
 import os
 
-fileprivate let targetSize = CGSize(width: 518, height: 392)
+import CandleDepth
+
+// Using 512x512 for now because 518x518 creates a non-contiguous CVPixelBuffer
+fileprivate let targetSize = CGSize(width: 512, height: 512)
 
 final class DataModel: ObservableObject {
     let camera = Camera()
     let context = CIContext()
-
-    /// The depth model.
-    var model: DepthAnythingV2SmallF16?
 
     /// A pixel buffer used as input to the model.
     let inputPixelBuffer: CVPixelBuffer
 
     /// The last image captured from the camera.
     var lastImage = OSAllocatedUnfairLock<CIImage?>(uncheckedState: nil)
+
+    var candleOutputImage = CandleDepthImage()
 
     /// The resulting depth image.
     @Published var depthImage: Image?
@@ -28,13 +29,17 @@ final class DataModel: ObservableObject {
             kCFAllocatorDefault,
             Int(targetSize.width),
             Int(targetSize.height),
-            kCVPixelFormatType_32ARGB,
+            kCVPixelFormatType_32BGRA,  // We probably need 32RGBA for candle compatibility, but it's not compatible with CVPixelBuffer on ioS
             nil,
             &buffer
         )
         guard status == kCVReturnSuccess else {
             fatalError("Failed to create pixel buffer")
         }
+
+        // Verify the buffer is contiguous so we can reuse in Candle without copying
+        assert(CVPixelBufferGetBytesPerRow(buffer!) == Int(4 * targetSize.width), "Pixel buffer must be contiguous")
+
         inputPixelBuffer = buffer
 
         // Decouple running the model from the camera feed since the model will run slower
@@ -54,7 +59,7 @@ final class DataModel: ObservableObject {
     }
 
     func runModel() async {
-        try! loadModel()
+        try! await loadCandleModel()
 
         let clock = ContinuousClock()
         var durations = [ContinuousClock.Duration]()
@@ -68,7 +73,7 @@ final class DataModel: ObservableObject {
                 durations.append(duration)
             }
 
-            let measureInterval = 100
+            let measureInterval = 10
             if durations.count == measureInterval {
                 let total = durations.reduce(Duration(secondsComponent: 0, attosecondsComponent: 0), +)
                 let average = total / measureInterval
@@ -81,30 +86,38 @@ final class DataModel: ObservableObject {
         }
     }
 
-    func loadModel() throws {
-        print("Loading model...")
-
-        let clock = ContinuousClock()
-        let start = clock.now
-
-        model = try DepthAnythingV2SmallF16()
-
-        let duration = clock.now - start
-        print("Model loaded (took \(duration.formatted(.units(allowed: [.seconds, .milliseconds]))))")
-    }
-
     func performInference(_ pixelBuffer: CVPixelBuffer) async throws {
-        guard let model else {
-            return
-        }
-
+        // Resize the input frame
         let originalSize = CGSize(width: CVPixelBufferGetWidth(pixelBuffer), height: CVPixelBufferGetHeight(pixelBuffer))
         let inputImage = CIImage(cvPixelBuffer: pixelBuffer).resized(to: targetSize)
+
         context.render(inputImage, to: inputPixelBuffer)
-        let result = try model.prediction(image: inputPixelBuffer)
-        let outputImage = CIImage(cvPixelBuffer: result.depth)
+
+        // TODO: can we create once?
+        guard let candleInputImage = makeDepthInput(from: inputPixelBuffer) else {
+            throw DepthError("Could not render image as CandleDepthImageView")
+        }
+
+        // TODO: reuse the output image memory and the candleRequest
+        var candleRequest = CandleDepthRequest(image: candleInputImage, use_color_map: 0)
+        let status = candle_depth_infer(&candleRequest, &candleOutputImage)
+        guard status == Ok else {
+            let lastError = String(cString: candle_depth_last_error())
+            throw DepthError("Candle depth inference error: \(lastError)")
+        }
+
+        guard let cgImage = makeCGImage(from: &candleOutputImage) else {
+            throw DepthError("Could not represent result as CGImage")
+        }
+        candle_depth_free_image(&candleOutputImage)
+
+        let outputImage = CIImage(cgImage: cgImage)
             .resized(to: originalSize)
             .image
+
+//        let outputImage = CIImage(cvPixelBuffer: result.depth)
+//            .resized(to: originalSize)
+//            .image
 
         Task { @MainActor in
             depthImage = outputImage
